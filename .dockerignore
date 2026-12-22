@@ -1,0 +1,14 @@
+.git
+.gitignore
+.gradle
+.idea
+build
+out
+*.iml
+*.iws
+*.ipr
+HELP.md
+gradlew.bat
+.vscode
+Dockerfile
+.dockerignore
