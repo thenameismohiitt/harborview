@@ -1,0 +1,237 @@
+package com.harborview.ingest.service;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import tools.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.*;
+
+@Service
+public class IngestService {
+    private static final Logger log = LoggerFactory.getLogger(IngestService.class);
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    public IngestService(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    public static class MemberPayload {
+        @JsonProperty("mbr_id") public String mbrId;
+        @JsonProperty("first_name") public String firstName;
+        @JsonProperty("last_name") public String lastName;
+        public String sex;
+        @JsonProperty("birth_year") public Integer birthYear;
+        @JsonProperty("preferred_language") public String preferredLanguage;
+        public String phone;
+        @JsonProperty("care_manager") public String careManager;
+        @JsonProperty("risk_score") public Double riskScore;
+        @JsonProperty("open_gaps") public List<String> openGaps;
+        @JsonProperty("last_contact_at") public String lastContactAt;
+        @JsonProperty("last_contact_outcome") public String lastContactOutcome;
+        @JsonProperty("outreach_consent") public String outreachConsent;
+        @JsonProperty("enrollment_status") public String enrollmentStatus;
+    }
+
+    public static class MemberPage {
+        @JsonProperty("snapshot_date") public String snapshotDate;
+        public List<MemberPayload> data;
+    }
+
+    public static class ClaimPayload {
+        @JsonProperty("mbr_id") public String mbrId;
+        public String code;
+        @JsonProperty("service_date") public String serviceDate;
+        @JsonProperty("received_date") public String receivedDate;
+        public String note;
+    }
+
+    public static class IngestResult {
+        public final int received;
+        public final int merged;
+        public final int skippedDuplicate;
+        public final int quarantined;
+
+        public IngestResult(int received, int merged, int skippedDuplicate, int quarantined) {
+            this.received = received;
+            this.merged = merged;
+            this.skippedDuplicate = skippedDuplicate;
+            this.quarantined = quarantined;
+        }
+    }
+
+    @Transactional
+    public IngestResult ingestMemberPage(String tenantId, String sourceFile, MemberPage page) {
+        Instant startedAt = Instant.now();
+        Instant snapshotEndUtc = LocalDate.parse(page.snapshotDate)
+                .plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+
+        int received = 0, merged = 0, skipped = 0, quarantined = 0;
+        List<MemberPayload> rows = page.data == null ? Collections.<MemberPayload>emptyList() : page.data;
+
+        for (MemberPayload row : rows) {
+            received++;
+            if (row.mbrId == null || row.mbrId.trim().isEmpty()) {
+                quarantine(tenantId, sourceFile, "MISSING_MBR_ID", row);
+                quarantined++;
+                continue;
+            }
+
+            Instant eventTimeUtc = null;
+            if (row.lastContactAt != null && !row.lastContactAt.trim().isEmpty()) {
+                try {
+                    eventTimeUtc = OffsetDateTime.parse(row.lastContactAt).toInstant();
+                } catch (Exception e) {
+                    quarantine(tenantId, sourceFile, "INVALID_TIMESTAMP", row);
+                    quarantined++;
+                    continue;
+                }
+                if (eventTimeUtc.isAfter(snapshotEndUtc)) {
+                    quarantine(tenantId, sourceFile, "FUTURE_TIMESTAMP", row);
+                    quarantined++;
+                    continue;
+                }
+            }
+
+            String cleanPhone = validatePhone(row.phone);
+            if (cleanPhone == null) {
+                quarantine(tenantId, sourceFile, "INVALID_PHONE", row);
+                quarantined++;
+            }
+
+            String payloadHash = sha256(toJson(row));
+            String sourceEventId = row.mbrId + ":" + payloadHash.substring(0, 16);
+
+            Integer exists = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM member_lineage WHERE tenant_id = ? AND mbr_id = ? AND source_event_id = ?",
+                    Integer.class, tenantId, row.mbrId, sourceEventId);
+            if (exists != null && exists > 0) {
+                skipped++;
+                continue;
+            }
+
+            jdbc.update(
+                    "INSERT INTO member_lineage (tenant_id, mbr_id, source_event_id, source_name, event_time_utc, payload_hash) VALUES (?, ?, ?, ?, ?, ?)",
+                    tenantId, row.mbrId, sourceEventId, sourceFile,
+                    eventTimeUtc != null ? Timestamp.from(eventTimeUtc) : null, payloadHash);
+
+            upsertGolden(tenantId, row, cleanPhone, eventTimeUtc);
+            merged++;
+        }
+
+        jdbc.update(
+                "INSERT INTO ingest_runs (tenant_id, started_at, finished_at, received_count, merged_count, skipped_count, quarantined_cnt) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                tenantId, Timestamp.from(startedAt), Timestamp.from(Instant.now()),
+                received, merged, skipped, quarantined);
+
+        log.info("ingest_complete tenant={} file={} received={} merged={} skipped={} quarantined={}",
+                tenantId, sourceFile, received, merged, skipped, quarantined);
+        return new IngestResult(received, merged, skipped, quarantined);
+    }
+
+    @Transactional
+    public int ingestClaims(String tenantId, List<ClaimPayload> claims) {
+        int inserted = 0;
+        if (claims == null) return 0;
+        for (ClaimPayload c : claims) {
+            if (c.mbrId == null || c.code == null || c.serviceDate == null) continue;
+            Integer exists = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM recent_claims WHERE tenant_id = ? AND mbr_id = ? AND code = ? AND service_date = ?",
+                    Integer.class, tenantId, c.mbrId, c.code, java.sql.Date.valueOf(c.serviceDate));
+            if (exists != null && exists > 0) continue;
+
+            jdbc.update(
+                    "INSERT INTO recent_claims (tenant_id, mbr_id, code, service_date, received_date, note) VALUES (?, ?, ?, ?, ?, ?)",
+                    tenantId, c.mbrId, c.code, java.sql.Date.valueOf(c.serviceDate),
+                    c.receivedDate != null ? java.sql.Date.valueOf(c.receivedDate) : null, c.note);
+            inserted++;
+        }
+        log.info("claims_ingest_complete tenant={} inserted={}", tenantId, inserted);
+        return inserted;
+    }
+
+    private void upsertGolden(String tenantId, MemberPayload incoming, String cleanPhone, Instant incomingTime) {
+        List<Map<String, Object>> existingRows = jdbc.queryForList(
+                "SELECT last_contact_at, open_gaps_json FROM golden_members WHERE tenant_id = ? AND mbr_id = ?",
+                tenantId, incoming.mbrId);
+
+        Set<String> gapUnion = new LinkedHashSet<String>(
+                incoming.openGaps == null ? Collections.<String>emptyList() : incoming.openGaps);
+        boolean incomingIsNewer = true;
+
+        if (!existingRows.isEmpty()) {
+            Map<String, Object> existing = existingRows.get(0);
+            Object existingTs = existing.get("last_contact_at");
+            if (existingTs instanceof Timestamp) {
+                Instant existingTime = ((Timestamp) existingTs).toInstant();
+                incomingIsNewer = incomingTime != null && incomingTime.isAfter(existingTime);
+            }
+            Object existingGaps = existing.get("open_gaps_json");
+            if (existingGaps != null && !existingGaps.toString().trim().isEmpty()) {
+                gapUnion.addAll(Arrays.asList(existingGaps.toString().split(",")));
+            }
+        }
+
+        String gapsCsv = String.join(",", gapUnion);
+        if (existingRows.isEmpty()) {
+            jdbc.update(
+                    "INSERT INTO golden_members (tenant_id, mbr_id, care_manager, phone, risk_score, outreach_consent, enrollment_status, last_contact_at, last_contact_outcome, open_gaps_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    tenantId, incoming.mbrId, incoming.careManager, cleanPhone,
+                    incoming.riskScore == null ? 0.0 : incoming.riskScore,
+                    incoming.outreachConsent, incoming.enrollmentStatus,
+                    incomingTime != null ? Timestamp.from(incomingTime) : null,
+                    incoming.lastContactOutcome, gapsCsv);
+        } else if (incomingIsNewer) {
+            jdbc.update(
+                    "UPDATE golden_members SET care_manager = ?, phone = COALESCE(?, phone), risk_score = ?, outreach_consent = ?, enrollment_status = ?, last_contact_at = ?, last_contact_outcome = ?, open_gaps_json = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND mbr_id = ?",
+                    incoming.careManager, cleanPhone,
+                    incoming.riskScore == null ? 0.0 : incoming.riskScore,
+                    incoming.outreachConsent, incoming.enrollmentStatus,
+                    incomingTime != null ? Timestamp.from(incomingTime) : null,
+                    incoming.lastContactOutcome, gapsCsv, tenantId, incoming.mbrId);
+        } else {
+            jdbc.update(
+                    "UPDATE golden_members SET open_gaps_json = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND mbr_id = ?",
+                    gapsCsv, tenantId, incoming.mbrId);
+        }
+    }
+
+    private String validatePhone(String rawPhone) {
+        if (rawPhone == null || rawPhone.trim().isEmpty()) return null;
+        String digits = rawPhone.replaceAll("\\D", "");
+        if (digits.length() != 10 || "0000000000".equals(digits)) return null;
+        return rawPhone.trim();
+    }
+
+    private void quarantine(String tenantId, String sourceFile, String errorCode, Object payload) {
+        jdbc.update(
+                "INSERT INTO quarantine_records (tenant_id, source_file, error_code, raw_payload) VALUES (?, ?, ?, ?)",
+                tenantId, sourceFile, errorCode, toJson(payload));
+    }
+
+    private String toJson(Object obj) {
+        try { return mapper.writeValueAsString(obj); }
+        catch (Exception e) { return "{}"; }
+    }
+
+    private String sha256(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : hash) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) { throw new RuntimeException(e); }
+    }
+}

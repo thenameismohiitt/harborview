@@ -16,7 +16,8 @@ RUN ./gradlew bootJar --no-daemon -x test && \
 FROM eclipse-temurin:21-jre AS runtime
 WORKDIR /app
 
-RUN groupadd --system spring && useradd --system --gid spring spring
+RUN groupadd --system spring && useradd --system --gid spring spring && \
+    mkdir -p /app/data && chown spring:spring /app/data
 
 COPY --from=build --chown=spring:spring /app/build/libs/*.jar /app/app.jar
 
