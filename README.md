@@ -24,19 +24,19 @@ The service starts on `http://localhost:8080` using a file-backed H2 database (`
 ```bash
 curl -X POST "http://localhost:8080/v1/ingest/members?source_file=members_page_1.json" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d /members_page_1.json
+  -d @/members_page_1.json
 
 curl -X POST "http://localhost:8080/v1/ingest/members?source_file=members_page_2.json" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d /members_page_2.json
+  -d @/members_page_2.json
 
 curl -X POST "http://localhost:8080/v1/ingest/members?source_file=members_page_3.json" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d /members_page_3.json
+  -d @/members_page_3.json
 
 curl -X POST "http://localhost:8080/v1/ingest/claims" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d /recent_claims.json
+  -d @/recent_claims.json
 ```
 
 ### Key Endpoints
@@ -59,7 +59,7 @@ docker run -p 8080:8080 member-ingest-api
 ```
 
 ## Assumptions
-* **Stack & Store:** Java 8 + Spring Boot 2.7.18 + Gradle with file-backed H2 for zero-infra local persistence and fast deployment. SQL schema is kept standard so production can swap the JDBC URL to PostgreSQL.
+* **Stack & Store:** Java + Spring Boot  + Gradle with file-backed H2 for zero-infra local persistence and fast deployment. SQL schema is kept standard so production can swap the JDBC URL to PostgreSQL.
 * **Dedupe Key & Event Time:** Canonical key is `(tenant_id, mbr_id)`—never matching on name, DOB, or phone. Mixed timezone offsets (`Z`, `-05:00`, `-06:00`) are normalized to UTC; newest valid `last_contact_at` wins rather than file order.
 * **Idempotency & Lineage:** Incoming rows are hashed into `source_event_id` and recorded in `member_lineage` keyed on `(tenant_id, mbr_id, source_event_id)`. Re-running exports skips already-processed rows without duplicating counts or drifting values.
 * **Care Gaps & Claims:** Open care gaps (`GSD`, `COL-E`, `CBP`) merge via union. Informational claims in `recent_claims.json` are stored separately in `recent_claims` and do not silently close open care gaps.
