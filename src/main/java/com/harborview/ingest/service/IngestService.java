@@ -166,15 +166,15 @@ public class IngestService {
                 "SELECT last_contact_at, open_gaps_json FROM golden_members WHERE tenant_id = ? AND mbr_id = ?",
                 tenantId, incoming.mbrId);
 
-        Set<String> gapUnion = new LinkedHashSet<String>(
+        Set<String> gapUnion = new TreeSet<String>(
                 incoming.openGaps == null ? Collections.<String>emptyList() : incoming.openGaps);
         boolean incomingIsNewer = true;
 
         if (!existingRows.isEmpty()) {
             Map<String, Object> existing = existingRows.get(0);
             Object existingTs = existing.get("last_contact_at");
-            if (existingTs instanceof Timestamp) {
-                Instant existingTime = ((Timestamp) existingTs).toInstant();
+            Instant existingTime = toInstant(existingTs);
+            if (existingTime != null) {
                 incomingIsNewer = incomingTime != null && incomingTime.isAfter(existingTime);
             }
             Object existingGaps = existing.get("open_gaps_json");
@@ -205,6 +205,13 @@ public class IngestService {
                     "UPDATE golden_members SET open_gaps_json = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND mbr_id = ?",
                     gapsCsv, tenantId, incoming.mbrId);
         }
+    }
+
+    private Instant toInstant(Object value) {
+        if (value instanceof OffsetDateTime) return ((OffsetDateTime) value).toInstant();
+        if (value instanceof Timestamp) return ((Timestamp) value).toInstant();
+        if (value instanceof Instant) return (Instant) value;
+        return null;
     }
 
     private String validatePhone(String rawPhone) {
