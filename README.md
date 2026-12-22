@@ -1,6 +1,6 @@
 # Member Ingest & Merge API
 
-A tenant-scoped backend service built with **Java 8, Spring Boot 2.7.18, Gradle, and file-backed H2** that ingests Harborview member exports and recent claims, maintains one golden record per member, and serves prioritised outreach lists and persisted call outcomes over a PHI-safe REST API.
+A tenant-scoped backend service built with **Java, Spring Boot,Gradle, and file-backed H2** that ingests Harborview member exports and recent claims, maintains one golden record per member, and serves prioritised outreach lists and persisted call outcomes over a PHI-safe REST API.
 
 ## How to Run It
 
@@ -19,10 +19,6 @@ The service starts on `http://localhost:8080` using a file-backed H2 database (`
   * **User Name:** `sa`
   * **Password:** *(blank)*
 
-### Run Tests
-```bash
-./gradlew test      # Windows: gradlew.bat test
-```
 
 ### Ingest Export Files
 ```bash
