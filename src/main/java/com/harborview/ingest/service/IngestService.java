@@ -83,8 +83,8 @@ public class IngestService {
         for (MemberPayload row : rows) {
             received++;
             if (row.mbrId == null || row.mbrId.trim().isEmpty()) {
-                quarantine(tenantId, sourceFile, "MISSING_MBR_ID", row);
-                quarantined++;
+                if (quarantine(tenantId, sourceFile, "MISSING_MBR_ID", row)) quarantined++;
+                else skipped++;
                 continue;
             }
 
@@ -93,21 +93,15 @@ public class IngestService {
                 try {
                     eventTimeUtc = OffsetDateTime.parse(row.lastContactAt).toInstant();
                 } catch (Exception e) {
-                    quarantine(tenantId, sourceFile, "INVALID_TIMESTAMP", row);
-                    quarantined++;
+                    if (quarantine(tenantId, sourceFile, "INVALID_TIMESTAMP", row)) quarantined++;
+                    else skipped++;
                     continue;
                 }
                 if (eventTimeUtc.isAfter(snapshotEndUtc)) {
-                    quarantine(tenantId, sourceFile, "FUTURE_TIMESTAMP", row);
-                    quarantined++;
+                    if (quarantine(tenantId, sourceFile, "FUTURE_TIMESTAMP", row)) quarantined++;
+                    else skipped++;
                     continue;
                 }
-            }
-
-            String cleanPhone = validatePhone(row.phone);
-            if (cleanPhone == null) {
-                quarantine(tenantId, sourceFile, "INVALID_PHONE", row);
-                quarantined++;
             }
 
             String payloadHash = sha256(toJson(row));
@@ -119,6 +113,11 @@ public class IngestService {
             if (exists != null && exists > 0) {
                 skipped++;
                 continue;
+            }
+
+            String cleanPhone = validatePhone(row.phone);
+            if (cleanPhone == null) {
+                if (quarantine(tenantId, sourceFile, "INVALID_PHONE", row)) quarantined++;
             }
 
             jdbc.update(
@@ -221,10 +220,18 @@ public class IngestService {
         return rawPhone.trim();
     }
 
-    private void quarantine(String tenantId, String sourceFile, String errorCode, Object payload) {
+    private boolean quarantine(String tenantId, String sourceFile, String errorCode, Object payload) {
+        String raw = toJson(payload);
+        Integer exists = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM quarantine_records WHERE tenant_id = ? AND error_code = ? AND raw_payload = ?",
+                Integer.class, tenantId, errorCode, raw);
+        if (exists != null && exists > 0) {
+            return false;
+        }
         jdbc.update(
                 "INSERT INTO quarantine_records (tenant_id, source_file, error_code, raw_payload) VALUES (?, ?, ?, ?)",
-                tenantId, sourceFile, errorCode, toJson(payload));
+                tenantId, sourceFile, errorCode, raw);
+        return true;
     }
 
     private String toJson(Object obj) {
