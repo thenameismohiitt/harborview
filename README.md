@@ -28,19 +28,19 @@ The service starts on `http://localhost:8080` using a file-backed H2 database (`
 ```bash
 curl -X POST "http://localhost:8080/v1/ingest/members?source_file=members_page_1.json" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d @/home/mohit/Downloads/members_page_1.json
+  -d /members_page_1.json
 
 curl -X POST "http://localhost:8080/v1/ingest/members?source_file=members_page_2.json" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d @/home/mohit/Downloads/members_page_2.json
+  -d /members_page_2.json
 
 curl -X POST "http://localhost:8080/v1/ingest/members?source_file=members_page_3.json" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d @/home/mohit/Downloads/members_page_3.json
+  -d /members_page_3.json
 
 curl -X POST "http://localhost:8080/v1/ingest/claims" \
   -H "Content-Type: application/json" -H "X-Tenant-Id: harborview" \
-  -d @/home/mohit/Downloads/recent_claims.json
+  -d /recent_claims.json
 ```
 
 ### Key Endpoints
