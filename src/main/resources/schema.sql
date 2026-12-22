@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS golden_members (
     last_contact_at      TIMESTAMP WITH TIME ZONE,
     last_contact_outcome VARCHAR(64),
     open_gaps_json       CLOB,
+    source_updated_at    TIMESTAMP WITH TIME ZONE,
     updated_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (tenant_id, mbr_id)
 );
@@ -63,3 +64,5 @@ CREATE TABLE IF NOT EXISTS ingest_runs (
     skipped_count   INT         NOT NULL DEFAULT 0,
     quarantined_cnt INT         NOT NULL DEFAULT 0
 );
+
+ALTER TABLE golden_members ADD COLUMN IF NOT EXISTS source_updated_at TIMESTAMP WITH TIME ZONE;

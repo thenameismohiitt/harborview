@@ -1,9 +1,11 @@
 package com.harborview.ingest.service;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,9 +24,16 @@ public class IngestService {
     private static final Logger log = LoggerFactory.getLogger(IngestService.class);
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper = new ObjectMapper();
+    private final boolean v2Enabled;
+    private final Instant v1DefaultUpdatedAt;
 
-    public IngestService(JdbcTemplate jdbc) {
+    public IngestService(
+            JdbcTemplate jdbc,
+            @Value("${ingest.v2-enabled:true}") boolean v2Enabled,
+            @Value("${ingest.v1-default-updated-at:2026-12-15T05:00:00Z}") String v1DefaultUpdatedAt) {
         this.jdbc = jdbc;
+        this.v2Enabled = v2Enabled;
+        this.v1DefaultUpdatedAt = Instant.parse(v1DefaultUpdatedAt);
     }
 
     public static class MemberPayload {
@@ -42,6 +51,7 @@ public class IngestService {
         @JsonProperty("last_contact_outcome") public String lastContactOutcome;
         @JsonProperty("outreach_consent") public String outreachConsent;
         @JsonProperty("enrollment_status") public String enrollmentStatus;
+        @JsonProperty("updated_at") public String updatedAt;
     }
 
     public static class MemberPage {
@@ -72,9 +82,28 @@ public class IngestService {
     }
 
     @Transactional
+    public IngestResult ingestMemberPage(String tenantId, String sourceFile, JsonNode rawPage) {
+        MemberPage page = new MemberPage();
+        page.snapshotDate = rawPage.path("snapshot_date").asText(null);
+        String schemaVersion = rawPage.path("schema_version").asText(null);
+        boolean pageIsV2 = "2.0".equals(schemaVersion);
+        page.data = new ArrayList<MemberPayload>();
+        for (JsonNode item : rawPage.path("data")) {
+            if ((pageIsV2 || item.has("member_id")) && !v2Enabled) {
+                throw new IllegalStateException("Atlasyn v2 ingestion is disabled (INGEST_V2_ENABLED=false)");
+            }
+            page.data.add(normalizeRow(item, schemaVersion));
+        }
+        return ingestMemberPage(tenantId, sourceFile, page);
+    }
+
+    @Transactional
     public IngestResult ingestMemberPage(String tenantId, String sourceFile, MemberPage page) {
         Instant startedAt = Instant.now();
-        Instant snapshotEndUtc = LocalDate.parse(page.snapshotDate)
+        LocalDate snapshotDate = (page.snapshotDate == null || page.snapshotDate.trim().isEmpty())
+                ? LocalDate.now(ZoneOffset.UTC)
+                : LocalDate.parse(page.snapshotDate);
+        Instant snapshotEndUtc = snapshotDate
                 .plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant();
 
         int received = 0, merged = 0, skipped = 0, quarantined = 0;
@@ -82,7 +111,10 @@ public class IngestService {
 
         for (MemberPayload row : rows) {
             received++;
-            if (row.mbrId == null || row.mbrId.trim().isEmpty()) {
+            if (row.mbrId != null) {
+                row.mbrId = row.mbrId.trim().toUpperCase(Locale.ROOT);
+            }
+            if (row.mbrId == null || row.mbrId.isEmpty()) {
                 if (quarantine(tenantId, sourceFile, "MISSING_MBR_ID", row)) quarantined++;
                 else skipped++;
                 continue;
@@ -99,6 +131,17 @@ public class IngestService {
                 }
                 if (eventTimeUtc.isAfter(snapshotEndUtc)) {
                     if (quarantine(tenantId, sourceFile, "FUTURE_TIMESTAMP", row)) quarantined++;
+                    else skipped++;
+                    continue;
+                }
+            }
+
+            Instant sourceUpdatedAt = v1DefaultUpdatedAt;
+            if (row.updatedAt != null && !row.updatedAt.trim().isEmpty()) {
+                try {
+                    sourceUpdatedAt = OffsetDateTime.parse(row.updatedAt).toInstant();
+                } catch (Exception e) {
+                    if (quarantine(tenantId, sourceFile, "INVALID_TIMESTAMP", row)) quarantined++;
                     else skipped++;
                     continue;
                 }
@@ -125,7 +168,7 @@ public class IngestService {
                     tenantId, row.mbrId, sourceEventId, sourceFile,
                     eventTimeUtc != null ? Timestamp.from(eventTimeUtc) : null, payloadHash);
 
-            upsertGolden(tenantId, row, cleanPhone, eventTimeUtc);
+            upsertGolden(tenantId, row, cleanPhone, eventTimeUtc, sourceUpdatedAt);
             merged++;
         }
 
@@ -160,22 +203,40 @@ public class IngestService {
         return inserted;
     }
 
-    private void upsertGolden(String tenantId, MemberPayload incoming, String cleanPhone, Instant incomingTime) {
+    private void upsertGolden(String tenantId, MemberPayload incoming, String cleanPhone, Instant incomingTime, Instant incomingUpdatedAt) {
         List<Map<String, Object>> existingRows = jdbc.queryForList(
-                "SELECT last_contact_at, open_gaps_json FROM golden_members WHERE tenant_id = ? AND mbr_id = ?",
+                "SELECT last_contact_at, open_gaps_json, source_updated_at, outreach_consent FROM golden_members WHERE tenant_id = ? AND mbr_id = ?",
                 tenantId, incoming.mbrId);
 
         Set<String> gapUnion = new TreeSet<String>(
                 incoming.openGaps == null ? Collections.<String>emptyList() : incoming.openGaps);
         boolean incomingIsNewer = true;
+        String resolvedConsent = incoming.outreachConsent;
 
         if (!existingRows.isEmpty()) {
             Map<String, Object> existing = existingRows.get(0);
-            Object existingTs = existing.get("last_contact_at");
-            Instant existingTime = toInstant(existingTs);
-            if (existingTime != null) {
-                incomingIsNewer = incomingTime != null && incomingTime.isAfter(existingTime);
+            Instant existingUpdatedAt = toInstant(existing.get("source_updated_at"));
+            if (existingUpdatedAt == null) {
+                existingUpdatedAt = v1DefaultUpdatedAt;
             }
+            if (incomingUpdatedAt.isAfter(existingUpdatedAt)) {
+                incomingIsNewer = true;
+            } else if (incomingUpdatedAt.isBefore(existingUpdatedAt)) {
+                incomingIsNewer = false;
+            } else {
+                Instant existingTime = toInstant(existing.get("last_contact_at"));
+                if (existingTime != null) {
+                    incomingIsNewer = incomingTime != null && incomingTime.isAfter(existingTime);
+                }
+            }
+
+            // Safety rule: keep revoked consent sticky so a stale v1 row cannot re-enable outreach.
+            Object existingConsent = existing.get("outreach_consent");
+            if ((existingConsent != null && "revoked".equalsIgnoreCase(existingConsent.toString()))
+                    || "revoked".equalsIgnoreCase(incoming.outreachConsent)) {
+                resolvedConsent = "revoked";
+            }
+
             Object existingGaps = existing.get("open_gaps_json");
             if (existingGaps != null && !existingGaps.toString().trim().isEmpty()) {
                 gapUnion.addAll(Arrays.asList(existingGaps.toString().split(",")));
@@ -185,24 +246,26 @@ public class IngestService {
         String gapsCsv = String.join(",", gapUnion);
         if (existingRows.isEmpty()) {
             jdbc.update(
-                    "INSERT INTO golden_members (tenant_id, mbr_id, care_manager, phone, risk_score, outreach_consent, enrollment_status, last_contact_at, last_contact_outcome, open_gaps_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO golden_members (tenant_id, mbr_id, care_manager, phone, risk_score, outreach_consent, enrollment_status, last_contact_at, last_contact_outcome, open_gaps_json, source_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     tenantId, incoming.mbrId, incoming.careManager, cleanPhone,
                     incoming.riskScore == null ? 0.0 : incoming.riskScore,
-                    incoming.outreachConsent, incoming.enrollmentStatus,
+                    resolvedConsent, incoming.enrollmentStatus,
                     incomingTime != null ? Timestamp.from(incomingTime) : null,
-                    incoming.lastContactOutcome, gapsCsv);
+                    incoming.lastContactOutcome, gapsCsv,
+                    Timestamp.from(incomingUpdatedAt));
         } else if (incomingIsNewer) {
             jdbc.update(
-                    "UPDATE golden_members SET care_manager = ?, phone = COALESCE(?, phone), risk_score = ?, outreach_consent = ?, enrollment_status = ?, last_contact_at = ?, last_contact_outcome = ?, open_gaps_json = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND mbr_id = ?",
+                    "UPDATE golden_members SET care_manager = ?, phone = COALESCE(?, phone), risk_score = ?, outreach_consent = ?, enrollment_status = ?, last_contact_at = COALESCE(?, last_contact_at), last_contact_outcome = COALESCE(?, last_contact_outcome), open_gaps_json = ?, source_updated_at = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND mbr_id = ?",
                     incoming.careManager, cleanPhone,
                     incoming.riskScore == null ? 0.0 : incoming.riskScore,
-                    incoming.outreachConsent, incoming.enrollmentStatus,
+                    resolvedConsent, incoming.enrollmentStatus,
                     incomingTime != null ? Timestamp.from(incomingTime) : null,
-                    incoming.lastContactOutcome, gapsCsv, tenantId, incoming.mbrId);
+                    incoming.lastContactOutcome, gapsCsv,
+                    Timestamp.from(incomingUpdatedAt), tenantId, incoming.mbrId);
         } else {
             jdbc.update(
-                    "UPDATE golden_members SET open_gaps_json = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND mbr_id = ?",
-                    gapsCsv, tenantId, incoming.mbrId);
+                    "UPDATE golden_members SET open_gaps_json = ?, outreach_consent = CASE WHEN ? = 'revoked' THEN 'revoked' ELSE outreach_consent END, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND mbr_id = ?",
+                    gapsCsv, resolvedConsent, tenantId, incoming.mbrId);
         }
     }
 
@@ -247,5 +310,39 @@ public class IngestService {
             for (byte b : hash) sb.append(String.format("%02x", b));
             return sb.toString();
         } catch (Exception e) { throw new RuntimeException(e); }
+    }
+
+    private MemberPayload normalizeRow(JsonNode raw, String schemaVersion) {
+        MemberPayload p = new MemberPayload();
+        boolean isV2 = "2.0".equals(schemaVersion) || raw.has("member_id");
+
+        if (isV2) {
+            String id = raw.path("member_id").asText(null);
+            p.mbrId = id != null ? id.trim().toUpperCase(Locale.ROOT) : null;
+            p.firstName = raw.path("name").path("given").asText(null);
+            p.lastName = raw.path("name").path("family").asText(null);
+            p.phone = raw.path("contact").path("phone").asText(null);
+            p.preferredLanguage = raw.path("contact").path("language").asText(null);
+            p.careManager = raw.path("assignment").path("care_manager").isNull()
+                    ? null : raw.path("assignment").path("care_manager").asText(null);
+            p.riskScore = raw.path("risk").path("score").isMissingNode()
+                    ? null : raw.path("risk").path("score").asDouble();
+            p.openGaps = new ArrayList<String>();
+            for (JsonNode g : raw.path("gaps")) p.openGaps.add(g.asText());
+            p.lastContactAt = raw.path("last_contact").path("at").isNull()
+                    ? null : raw.path("last_contact").path("at").asText(null);
+            p.lastContactOutcome = raw.path("last_contact").path("outcome").isNull()
+                    ? null : raw.path("last_contact").path("outcome").asText(null);
+            String consent = raw.path("consent").path("outreach").path("status").asText("unknown");
+            if ("withdrawn".equalsIgnoreCase(consent)) p.outreachConsent = "revoked";
+            else if ("not_recorded".equalsIgnoreCase(consent)) p.outreachConsent = "unknown";
+            else p.outreachConsent = consent.toLowerCase(Locale.ROOT);
+            p.enrollmentStatus = raw.path("status").path("enrollment").asText(null);
+            p.updatedAt = raw.path("updated_at").isNull() ? null : raw.path("updated_at").asText(null);
+        } else {
+            p = mapper.convertValue(raw, MemberPayload.class);
+            if (p.mbrId != null) p.mbrId = p.mbrId.trim().toUpperCase(Locale.ROOT);
+        }
+        return p;
     }
 }

@@ -3,6 +3,7 @@ package com.harborview.ingest.controller;
 import com.harborview.ingest.service.IngestService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import tools.jackson.databind.JsonNode;
 
 import java.util.Collections;
 import java.util.List;
@@ -18,11 +19,15 @@ public class IngestController {
     }
 
     @PostMapping("/members")
-    public ResponseEntity<IngestService.IngestResult> ingestMembers(
+    public ResponseEntity<?> ingestMembers(
             @RequestHeader(value = "X-Tenant-Id", defaultValue = "harborview") String tenantId,
             @RequestParam(value = "source_file", defaultValue = "upload.json") String sourceFile,
-            @RequestBody IngestService.MemberPage page) {
-        return ResponseEntity.ok(ingestService.ingestMemberPage(tenantId, sourceFile, page));
+            @RequestBody JsonNode page) {
+        try {
+            return ResponseEntity.ok(ingestService.ingestMemberPage(tenantId, sourceFile, page));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(503).body(Collections.singletonMap("error", e.getMessage()));
+        }
     }
 
     @PostMapping("/claims")
